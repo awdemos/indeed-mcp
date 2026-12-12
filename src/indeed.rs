@@ -131,7 +131,7 @@ impl IndeedClient {
         }
 
         if let Some(errors) = response_body.get("errors") {
-            if errors.as_array().map_or(false, |a| !a.is_empty()) {
+            if errors.as_array().is_some_and(|a| !a.is_empty()) {
                 let first = &errors[0];
                 let msg = first
                     .get("message")
@@ -216,7 +216,7 @@ impl IndeedClient {
         }
 
         if let Some(errors) = response_body.get("errors") {
-            if errors.as_array().map_or(false, |a| !a.is_empty()) {
+            if errors.as_array().is_some_and(|a| !a.is_empty()) {
                 let first = &errors[0];
                 let msg = first
                     .get("message")

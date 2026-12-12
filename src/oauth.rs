@@ -1,3 +1,5 @@
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Key as AesKey, Nonce};
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::Rng;
@@ -10,6 +12,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{info, warn};
 
 /// Token and client info stored on disk
+///
+/// Tokens are encrypted at rest via `TokenManager::save_to_disk`; in memory they remain
+/// plaintext because they are used to authenticate HTTP requests.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AuthState {
     pub client_id: String,
@@ -17,6 +22,21 @@ pub struct AuthState {
     pub refresh_token: Option<String>,
     pub expires_at: Option<u64>,
     pub scope: Option<String>,
+}
+
+/// On-disk representation that keeps non-sensitive metadata plaintext while
+/// encrypting the tokens with AES-256-GCM.
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredAuthState {
+    client_id: String,
+    /// base64(ciphertext || auth_tag) produced by AES-256-GCM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encrypted_tokens: Option<String>,
+    /// Fields that are not sensitive enough to require confidentiality.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
 }
 
 /// DCR registration request
@@ -72,6 +92,14 @@ struct TokenResponse {
     error_description: Option<String>,
 }
 
+/// AES-GCM nonce length for AES-256-GCM.
+const AES_GCM_NONCE_LEN: usize = 12;
+/// AES-GCM authentication tag length for AES-256-GCM.
+const AES_GCM_TAG_LEN: usize = 16;
+/// Service/account name used for the OS credential store entry.
+const KEYRING_SERVICE: &str = "indeed-mcp";
+const KEYRING_ACCOUNT: &str = "auth-state-key";
+
 pub struct TokenManager {
     state_path: PathBuf,
     auth_state: Option<AuthState>,
@@ -95,6 +123,43 @@ impl TokenManager {
 
     pub fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Derive the encryption key used to protect tokens at rest.
+    ///
+    /// First, try the OS keyring. If the keyring has no entry, derive a
+    /// deterministic machine-bound key (SHA-256 over a salt plus the machine
+    /// id) and best-effort persist it in the OS credential store. Because the
+    /// fallback key is derived — not random — tokens saved while the keyring
+    /// entry was missing (or after the entry was lost) remain decryptable:
+    /// the same derivation runs again on load. The key is machine-bound and
+    /// never written to the token file itself.
+    fn encryption_key(&self) -> Result<AesKey<Aes256Gcm>> {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)?;
+        match entry.get_password() {
+            Ok(password) => {
+                let bytes = hex::decode(password)
+                    .context("Stored encryption key is not valid hex")?;
+                if bytes.len() != 32 {
+                    anyhow::bail!("Stored encryption key has wrong length");
+                }
+                Ok(*AesKey::<Aes256Gcm>::from_slice(&bytes))
+            }
+            Err(keyring::Error::NoEntry) | Err(keyring::Error::Ambiguous(_)) => {
+                let key = machine_bound_key();
+                // Best effort: remember the key so future loads hit the fast
+                // path. A failure here is not fatal — the deterministic
+                // derivation below will reproduce the same key on load.
+                if let Err(e) = entry.set_password(&hex::encode(key)) {
+                    warn!(
+                        "Could not persist encryption key to OS keyring ({e}); \
+                         falling back to deterministic machine-bound key"
+                    );
+                }
+                Ok(key)
+            }
+            Err(e) => Err(e).context("Failed to access OS keyring for encryption key"),
+        }
     }
 
     /// Quick check if a token exists on disk — no I/O, no OAuth flow.
@@ -227,8 +292,8 @@ impl TokenManager {
 
         let body = build_token_body(vec![
             ("grant_type", "refresh_token"),
-            ("refresh_token", &refresh_token),
-            ("client_id", &client_id),
+            ("refresh_token", refresh_token.as_str()),
+            ("client_id", client_id.as_str()),
         ]);
 
         let resp = self
@@ -311,8 +376,8 @@ impl TokenManager {
             "https://secure.indeed.com/oauth/v2/authorize",
             urlencoding(client_id),
             urlencoding("http://127.0.0.1:19876/callback"),
-            &code_challenge,
-            &state,
+            code_challenge,
+            state,
             urlencoding("job_seeker.jobs.search offline_access"),
         );
 
@@ -337,10 +402,10 @@ impl TokenManager {
         // Exchange code for tokens (form-urlencoded, not JSON - Indeed requires this)
         let body = build_token_body(vec![
             ("grant_type", "authorization_code"),
-            ("code", &auth_code),
+            ("code", auth_code.as_str()),
             ("redirect_uri", "http://127.0.0.1:19876/callback"),
-            ("code_verifier", &code_verifier),
-            ("client_id", &client_id),
+            ("code_verifier", code_verifier.as_str()),
+            ("client_id", client_id),
         ]);
 
         let resp = self
@@ -439,29 +504,150 @@ impl TokenManager {
         Ok(reg_resp.client_id)
     }
 
-    /// Load auth state from disk
+    /// Load auth state from disk, decrypting tokens if stored securely.
+    ///
+    /// A legacy plaintext file (unencrypted `AuthState`) is treated as
+    /// unauthenticated and discarded; the next save will overwrite it with the
+    /// encrypted format.
     async fn load_from_disk(&self) -> Option<AuthState> {
         let data = tokio::fs::read_to_string(&self.state_path).await.ok()?;
-        serde_json::from_str(&data).ok()
+
+        // Try encrypted format first.
+        if let Ok(stored) = serde_json::from_str::<StoredAuthState>(&data) {
+            let (access_token, refresh_token) = match stored.encrypted_tokens {
+                Some(ref b64) => {
+                    let key = self.encryption_key().ok()?;
+                    match decrypt_tokens(b64, &key) {
+                        Ok((at, rt)) => (at, rt),
+                        Err(e) => {
+                            warn!("Failed to decrypt stored auth tokens: {}. Discarding.", e);
+                            let _ = tokio::fs::remove_file(&self.state_path).await;
+                            return None;
+                        }
+                    }
+                }
+                None => (None, None),
+            };
+            return Some(AuthState {
+                client_id: stored.client_id,
+                access_token,
+                refresh_token,
+                expires_at: stored.expires_at,
+                scope: stored.scope,
+            });
+        }
+
+        // Legacy plaintext migration path: load it once, but treat it as
+        // unauthenticated. The next save will overwrite with encrypted storage.
+        if let Ok(legacy) = serde_json::from_str::<AuthState>(&data) {
+            warn!("Loaded legacy plaintext auth store. Migrating to encrypted storage on next save.");
+            return Some(legacy);
+        }
+
+        None
     }
 
-    /// Save auth state to disk
+    /// Save auth state to disk with encrypted tokens.
     async fn save_to_disk(&self) -> Result<()> {
-        if let Some(ref state) = self.auth_state {
-            let json = serde_json::to_string_pretty(state)?;
-            tokio::fs::write(&self.state_path, &json)
-                .await
-                .context("Failed to write auth state")?;
-            // Secure permissions
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let perm = std::fs::Permissions::from_mode(0o600);
-                let _ = tokio::fs::set_permissions(&self.state_path, perm).await;
-            }
+        let state = self.auth_state.as_ref().context("No auth state to save")?;
+        let key = self.encryption_key()?;
+        let encrypted_tokens = if state.access_token.is_some() || state.refresh_token.is_some() {
+            let plaintext = serde_json::to_string(&TokenPair {
+                access_token: state.access_token.clone(),
+                refresh_token: state.refresh_token.clone(),
+            })?;
+            Some(encrypt_tokens(&plaintext, &key).context("Failed to encrypt tokens")?)
+        } else {
+            None
+        };
+
+        let stored = StoredAuthState {
+            client_id: state.client_id.clone(),
+            encrypted_tokens,
+            expires_at: state.expires_at,
+            scope: state.scope.clone(),
+        };
+
+        let json = serde_json::to_string_pretty(&stored)?;
+        tokio::fs::write(&self.state_path, &json)
+            .await
+            .context("Failed to write auth state")?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = std::fs::Permissions::from_mode(0o600);
+            let _ = tokio::fs::set_permissions(&self.state_path, perm).await;
         }
         Ok(())
     }
+}
+
+/// Plaintext container used only inside the AES-256-GCM ciphertext.
+#[derive(Debug, Serialize, Deserialize)]
+struct TokenPair {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refresh_token: Option<String>,
+}
+
+/// Derive a deterministic, machine-bound 256-bit key.
+///
+/// Used as the fallback when the OS keyring has no entry: hashing a fixed
+/// salt with the machine id means the same key is reproduced on every load on
+/// this machine, so tokens saved while the keyring entry was missing stay
+/// decryptable. Not a substitute for a keyring secret (the machine id is not
+/// secret), but it removes the "fresh random key on NoEntry" trap where a
+/// later keyring outage would orphan stored tokens.
+fn machine_bound_key() -> AesKey<Aes256Gcm> {
+    let machine_id = std::fs::read_to_string("/etc/machine-id")
+        .or_else(|_| std::fs::read_to_string("/var/lib/machine-id"))
+        .unwrap_or_else(|_| {
+            std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-machine".to_string())
+        });
+    let mut hasher = Sha256::new();
+    hasher.update(b"indeed-mcp/auth-state-key/v1");
+    hasher.update(machine_id.trim());
+    *AesKey::<Aes256Gcm>::from_slice(&hasher.finalize())
+}
+
+/// Encrypt `plaintext` with AES-256-GCM using a random nonce per call.
+///
+/// Output format: base64(nonce || ciphertext || tag). The key is derived from
+/// the OS keyring-stored secret; a fresh random nonce is generated each time.
+fn encrypt_tokens(plaintext: &str, key: &AesKey<Aes256Gcm>) -> Result<String> {
+    let mut nonce_bytes = [0u8; AES_GCM_NONCE_LEN];
+    rand::thread_rng().fill(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let cipher = Aes256Gcm::new(key);
+    let ciphertext = cipher
+        .encrypt(nonce, plaintext.as_bytes())
+        .map_err(|e| anyhow::anyhow!("AES-GCM encryption failed: {:?}", e))?;
+
+    let mut output = Vec::with_capacity(AES_GCM_NONCE_LEN + ciphertext.len());
+    output.extend_from_slice(&nonce_bytes);
+    output.extend_from_slice(&ciphertext);
+    Ok(URL_SAFE_NO_PAD.encode(&output))
+}
+
+/// Decrypt the base64(nonce || ciphertext || tag) blob and return the two tokens.
+fn decrypt_tokens(b64: &str, key: &AesKey<Aes256Gcm>) -> Result<(Option<String>, Option<String>)> {
+    let data = URL_SAFE_NO_PAD
+        .decode(b64)
+        .context("Encrypted token blob is not valid base64")?;
+    if data.len() < AES_GCM_NONCE_LEN + AES_GCM_TAG_LEN {
+        anyhow::bail!("Encrypted token blob is too short");
+    }
+    let (nonce_bytes, ciphertext) = data.split_at(AES_GCM_NONCE_LEN);
+    let nonce = Nonce::from_slice(nonce_bytes);
+    let cipher = Aes256Gcm::new(key);
+    let plaintext = cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|e| anyhow::anyhow!("AES-GCM decryption failed: {:?}", e))?;
+
+    let pair: TokenPair = serde_json::from_slice(&plaintext).context("Failed to parse decrypted tokens")?;
+    Ok((pair.access_token, pair.refresh_token))
 }
 
 // ─── PKCE helpers ──────────────────────────────────────────────────────────

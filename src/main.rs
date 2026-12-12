@@ -1,3 +1,4 @@
+mod apply;
 mod indeed;
 mod oauth;
 
@@ -37,6 +38,12 @@ pub struct JobDetailArgs {
     pub job_id: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ApplyToJobArgs {
+    #[schemars(description = "Full URL of the Indeed job posting to apply to")]
+    pub job_url: String,
+}
+
 // ── MCP Server ─────────────────────────────────────────────────────────
 
 pub struct IndeedMcpServer {
@@ -44,6 +51,12 @@ pub struct IndeedMcpServer {
     tool_router: ToolRouter<Self>,
     indeed: indeed::IndeedClient,
     token_mgr: Arc<Mutex<oauth::TokenManager>>,
+}
+
+impl Default for IndeedMcpServer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[tool_router]
@@ -116,6 +129,23 @@ impl IndeedMcpServer {
             Err(e) => format!("Job detail lookup failed: {}", e),
         }
     }
+
+    #[tool(description = "Apply to a job on Indeed using the user's logged-in browser session. Supports Indeed Easy Apply / Apply with Indeed and opens company-site applications in a new tab.")]
+    fn apply_to_job(
+        &self,
+        Parameters(args): Parameters<ApplyToJobArgs>,
+    ) -> String {
+        let client = apply::WebBridgeClient::new("indeed-mcp-apply");
+        if let Err(e) = self.block_on(client.ensure_daemon()) {
+            return format!("WebBridge daemon error: {}", e);
+        }
+
+        match self.block_on(client.apply_to_job(&args.job_url)) {
+            Ok(result) => serde_json::to_string_pretty(&result)
+                .unwrap_or_else(|e| format!("Result error: {}", e)),
+            Err(e) => format!("Apply failed: {}", e),
+        }
+    }
 }
 
 #[tool_handler]
@@ -127,9 +157,11 @@ impl ServerHandler for IndeedMcpServer {
                 .build(),
         )
         .with_instructions(
-            "Indeed Job Search MCP Server - Search for jobs, get detailed job postings. \
+            "Indeed Job Search MCP Server - Search for jobs, get detailed job postings, \
+             and apply to listings using the user's logged-in browser session. \
              Use jobs_search to find jobs by keyword and location, \
-             and job_detail to get comprehensive information about a specific listing.",
+             job_detail to get comprehensive information about a specific listing, \
+             and apply_to_job to start an application via Indeed Easy Apply or a company site.",
         )
     }
 }

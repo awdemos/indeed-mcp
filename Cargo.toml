@@ -13,9 +13,14 @@ name = "indeed-mcp"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm = "0.10"
 anyhow = "1"
 base64 = "0.22"
+dirs = "5"
+hex = "0.4"
+keyring = "3"
 open = "5"
+pbkdf2 = "0.12"
 rand = "0.8"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 rmcp = { version = "=1.1.0", features = ["server", "macros", "transport-io"] }
