@@ -78,9 +78,9 @@ Where that goes, and how the shape differs:
 
 | Client | Config file | Notes |
 |--------|-------------|-------|
-| Claude Code | `~/.claude/settings.json` | Under `mcpServers`, add `"type": "stdio"` |
+| assistant-code | `~/.assistant-model/settings.json` | Under `mcpServers`, add `"type": "stdio"` |
 | Codex CLI | `.codex/settings.json` in the project root | Under `mcpServers`, add `"type": "stdio"` |
-| Claude Desktop | `claude_desktop_config.json` | Under `mcpServers`, no `type` field |
+| assistant-desktop | `assistant_desktop_config.json` | Under `mcpServers`, no `type` field |
 | Continue (VS Code / JetBrains) | `~/.continue/config.json` | Nested under `experimental.mcpServers`, with `"type": "stdio"` |
 | Cursor | Settings, Features, MCP Servers | Enter type `stdio`, name `indeed`, and the binary path |
 | OpenCode | `opencode.json` | Under `mcp`, with `"type": "local"` and `"command"` as an array containing the binary path |
