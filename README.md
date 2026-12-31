@@ -1,5 +1,7 @@
 # Indeed MCP Server
 
+[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/awdemos)
+
 An MCP (Model Context Protocol) server, written in Rust, that gives AI assistants access to Indeed job search. It exposes two tools, job search and job detail, and speaks MCP over stdio (the standard input/output pipes between a client process and the server it spawns), so any client that can start a subprocess can use it.
 
 Built with [rmcp](https://crates.io/crates/rmcp).
