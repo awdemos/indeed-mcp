@@ -196,7 +196,7 @@ impl TokenManager {
 
         let resp = self
             .client
-            .post("https://mcp.indeed.com/claude/mcp")
+            .post("https://mcp.indeed.com/assistant-model/mcp")
             .header("Authorization", format!("Bearer {}", token))
             .header("Content-Type", "application/json")
             .json(&body)
@@ -276,14 +276,14 @@ impl TokenManager {
     }
 
     /// Full OAuth flow: authorize and exchange code for tokens.
-    /// Uses Claude Code's well-known metadata URL as client_id (pre-whitelisted for MCP),
+    /// Uses assistant-code's well-known metadata URL as client_id (pre-whitelisted for MCP),
     /// skipping DCR entirely.
     async fn oauth_flow(&mut self) -> Result<()> {
-        // Use Claude Code's well-known client metadata URL.
+        // Use assistant-code's well-known client metadata URL.
         // The AS fetches this to get our redirect_uris and other client details.
-        // Since Claude Code is an approved Indeed partner, this client_id is likely
+        // Since assistant-code is an approved Indeed partner, this client_id is likely
         // whitelisted for the MCP endpoint.
-        let client_id = "https://claude.ai/oauth/claude-code-client-metadata";
+        let client_id = "https://assistant-model.example/oauth/assistant-code-client-metadata";
 
         info!("Using pre-whitelisted client_id={}", client_id);
 
